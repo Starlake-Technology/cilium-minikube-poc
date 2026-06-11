@@ -1,0 +1,87 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cilium-node-cleaner
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: cilium-node-cleaner
+rules:
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch", "patch", "update"]
+- apiGroups: ["cilium.io"]
+  resources: ["ciliumnodes"]
+  verbs: ["get", "list", "watch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: cilium-node-cleaner
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cilium-node-cleaner
+subjects:
+- kind: ServiceAccount
+  name: cilium-node-cleaner
+  namespace: kube-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cilium-node-cleaner
+  namespace: kube-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cilium-node-cleaner
+  template:
+    metadata:
+      labels:
+        app: cilium-node-cleaner
+    spec:
+      serviceAccountName: cilium-node-cleaner
+      # Taint toleration to ensure this can run even if nodes are under pressure,
+      # but we don't necessarily want it on the gateway nodes themselves if they are all down.
+      # Usually running on the control-plane or a standard worker is best.
+      containers:
+      - name: cleaner
+        image: bitnami/kubectl:latest
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -e
+          echo "Starting Robust CiliumNode health monitor (polling every 10s)..."
+          while true; do
+            # 1. FAILOVER: Delete CiliumNodes for unhealthy nodes
+            # We look at all CiliumNodes to ensure any stale gateway info is removed.
+            # This triggers Cilium to re-evaluate policies for any node that was a gateway.
+            for cn in $(kubectl get ciliumnodes -l egress-gateway=true -o jsonpath='{.items[*].metadata.name}' 2>/dev/null); do
+              READY=$(kubectl get node "$cn" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || echo "NotFound")
+              if [ "$READY" != "True" ]; then
+                echo "Node '$cn' is unhealthy or missing (Status: $READY). Deleting CiliumNode to trigger failover..."
+                kubectl delete ciliumnode "$cn" --ignore-not-found --wait=false
+              fi
+            done
+
+            # 2. HEALING: Restore labels to healthy gateway nodes
+            # Identify gateway candidates by the 'dedicated=egress-gateway' taint applied during setup.
+            # This ensures that if a node loses its 'egress-gateway=true' label on restart, it is restored.
+            GATEWAY_CANDIDATES=$(kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.taints[?(@.key=="dedicated")].value}{"\n"}{end}' 2>/dev/null | grep "egress-gateway" | cut -f1 || true)
+            for node in $GATEWAY_CANDIDATES; do
+              READY=$(kubectl get node "$node" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+              if [ "$READY" == "True" ]; then
+                HAS_LABEL=$(kubectl get node "$node" -o jsonpath='{.metadata.labels.egress-gateway}' 2>/dev/null)
+                if [ "$HAS_LABEL" != "true" ]; then
+                  echo "Restoring missing egress-gateway label to healthy node '$node'..."
+                  kubectl label node "$node" egress-gateway=true --overwrite
+                fi
+              fi
+            done
+            sleep 5
+          done
